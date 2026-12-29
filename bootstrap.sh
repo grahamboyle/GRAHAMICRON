@@ -31,5 +31,8 @@ run_step "03-venv.sh"
 run_step "04-config.sh"
 run_step "05-service.sh"
 run_step "06-node-exporter.sh"
+run_step "07-pihole.sh"
+run_step "08-ddns.sh"
+run_step "09-pihole-ha.sh"
 
 echo "GRAHAMICRON healthmob bootstrap complete. Verify with: sudo ./audit.sh"
