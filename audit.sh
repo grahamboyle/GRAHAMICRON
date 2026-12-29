@@ -237,6 +237,136 @@ else
   fail "port 9100 not listening - is node_exporter running?"
 fi
 
+# --------------------------------------------------------------- 9. Pi-hole
+section "9. Pi-hole (scripts/07-pihole.sh)"
+if command -v pihole-FTL >/dev/null 2>&1; then
+  pass "pihole-FTL installed"
+  systemctl is-enabled --quiet pihole-FTL 2>/dev/null && pass "enabled" || warn "not enabled"
+  systemctl is-active --quiet pihole-FTL 2>/dev/null && pass "active" || fail "not active (journalctl -u pihole-FTL -n 20)"
+else
+  fail "pihole-FTL missing - run sudo ./bootstrap.sh"
+fi
+if ss -Hlu "sport = :53" 2>/dev/null | grep -q .; then
+  pass "UDP 53 listening"
+else
+  fail "UDP 53 not listening - is pihole-FTL running?"
+fi
+if timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/53" 2>/dev/null; then
+  pass "TCP 53 listening"
+else
+  fail "TCP 53 not listening"
+fi
+if timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/80" 2>/dev/null; then
+  pass "web admin reachable on :80"
+else
+  fail "web admin not reachable on :80"
+fi
+if command -v pihole-FTL >/dev/null 2>&1; then
+  ups="$(pihole-FTL --config dns.upstreams 2>/dev/null || true)"
+  ok=1
+  for u in 8.8.8.8 1.1.1.1 64.43.51.22 64.43.51.150; do
+    grep -q "${u}" <<<"${ups}" || ok=0
+  done
+  if [[ "${ok}" == "1" ]]; then
+    pass "upstreams match fleet (8.8.8.8, 1.1.1.1, 64.43.51.22, 64.43.51.150)"
+  else
+    warn "upstreams are '${ups:-?}' - re-run sudo ./bootstrap.sh (step 07)"
+  fi
+  ql="$(pihole-FTL --config dns.queryLogging 2>/dev/null || true)"
+  if [[ "${ql}" == "false" ]]; then
+    pass "query logging off"
+  else
+    warn "dns.queryLogging is '${ql:-?}' (expected false)"
+  fi
+  if [[ -n "$(pihole-FTL sqlite3 /etc/pihole/gravity.db "SELECT id FROM adlist WHERE address='https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts'" 2>/dev/null)" ]]; then
+    pass "adlist StevenBlack/hosts present"
+  else
+    warn "adlist StevenBlack/hosts missing - re-run sudo ./bootstrap.sh (step 07)"
+  fi
+  grow="$(pihole-FTL sqlite3 /etc/pihole/gravity.db 'SELECT COUNT(*) FROM gravity' 2>/dev/null || echo 0)"
+  if [[ "${grow}" != "0" ]]; then
+    pass "gravity populated (${grow} blocked domains)"
+  else
+    warn "gravity table empty - re-run sudo ./bootstrap.sh (step 07)"
+  fi
+fi
+if have dig; then
+  cdig="$(dig +short +time=2 +tries=1 @127.0.0.1 oraracalp-scan 2>/dev/null | head -n1)"
+  if [[ "${cdig}" == "192.168.0.156" || "${cdig}" == "192.168.0.157" ]]; then
+    pass "custom DNS: oraracalp-scan -> ${cdig}"
+  else
+    warn "custom DNS lookup returned '${cdig:-no answer}' (expected 192.168.0.156/157)"
+  fi
+else
+  skip "dig not available - custom DNS lookup check skipped"
+fi
+
+# ---------------------------------------------------------------- 10. DDNS
+section "10. Cloudflare DDNS (scripts/08-ddns.sh)"
+DDNS_BIN=/usr/local/sbin/cloudflare-ddns.sh
+DDNS_ENV=/etc/ddns/cloudflare.env
+DDNS_CRON=/etc/cron.d/cloudflare-ddns
+if [[ -x "${DDNS_BIN}" ]]; then
+  if cmp -s "${REPO_DIR}/files/cloudflare-ddns.sh" "${DDNS_BIN}"; then
+    pass "${DDNS_BIN} matches repo template"
+  else
+    warn "${DDNS_BIN} differs from repo - re-run sudo ./bootstrap.sh"
+  fi
+else
+  fail "${DDNS_BIN} missing - run sudo ./bootstrap.sh"
+fi
+if [[ -f "${DDNS_ENV}" ]]; then
+  perm="$(stat -c %a "${DDNS_ENV}" 2>/dev/null || echo '?')"
+  if [[ "${perm}" == "600" ]]; then
+    pass "${DDNS_ENV} present (0600 root)"
+  else
+    warn "${DDNS_ENV} is ${perm} (expected 600): sudo chmod 600 ${DDNS_ENV}"
+  fi
+  if grep -q '^DDNS_ZONE_ID=' "${DDNS_ENV}" && grep -q '^DDNS_API_TOKEN=' "${DDNS_ENV}"; then
+    pass "DDNS_ZONE_ID / DDNS_API_TOKEN rendered"
+  else
+    fail "${DDNS_ENV} lacks DDNS_ZONE_ID / DDNS_API_TOKEN"
+  fi
+else
+  fail "${DDNS_ENV} missing - set DDNS_ZONE_ID / DDNS_API_TOKEN in config.env and re-run"
+fi
+if [[ -f "${DDNS_CRON}" ]] && grep -q 'cloudflare-ddns.sh' "${DDNS_CRON}"; then
+  pass "${DDNS_CRON} installed (*/5, root)"
+else
+  fail "${DDNS_CRON} missing - run sudo ./bootstrap.sh"
+fi
+systemctl is-active --quiet cron 2>/dev/null && pass "cron active" || fail "cron not active"
+if [[ -f /var/log/cloudflare-ddns.log ]]; then
+  pass "log present ($(wc -l < /var/log/cloudflare-ddns.log) lines)"
+else
+  skip "no log yet (created on the first cycle)"
+fi
+
+# ---------------------------------------------------------- 11. Pi-hole HA
+section "11. Pi-hole HA (scripts/09-pihole-ha.sh)"
+HA_PEER=192.168.0.204
+if [[ -f /etc/pihole-ha/nodes.conf ]]; then
+  pass "/etc/pihole-ha/nodes.conf present"
+  if grep -q "${HOST_IP}" /etc/pihole-ha/nodes.conf && grep -q "${HA_PEER}" /etc/pihole-ha/nodes.conf; then
+    pass "node list contains both cluster IPs (${HOST_IP}, ${HA_PEER})"
+  else
+    warn "nodes.conf does not list both ${HOST_IP} and ${HA_PEER}"
+  fi
+else
+  fail "/etc/pihole-ha/nodes.conf missing - run step 09 (sudo /opt/pihole-ha-cluster/setup.sh)"
+fi
+systemctl is-active --quiet pihole-ha.service 2>/dev/null && pass "pihole-ha.service active" || fail "pihole-ha.service not active (journalctl -u pihole-ha -n 20)"
+if timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/8887" 2>/dev/null; then
+  pass "sync/API port 8887 listening"
+else
+  fail "port 8887 not listening - is pihole-ha running?"
+fi
+if timeout 3 bash -c "exec 3<>/dev/tcp/${HA_PEER}/8887" 2>/dev/null; then
+  pass "peer ${HA_PEER}:8887 reachable"
+else
+  warn "peer ${HA_PEER}:8887 not reachable (peer down or rebooting?)"
+fi
+
 printf '\n%s\n' "${B}== summary ==${N}"
 echo "  pass: ${PASS}  fail: ${FAIL}  warn: ${WARN}  skip: ${SKIP}"
 [[ "${FAIL}" -eq 0 ]] && exit 0 || exit 1
